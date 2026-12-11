@@ -1,0 +1,7 @@
+DigitalPersona Web SDK scripts copied from the package versions tested in prueba-huellas:
+
+@digitalpersona/fingerprint 1.0.0
+@digitalpersona/websdk 1.1.0
+
+Copyright HID Global and contributors. See LICENSE-fingerprint.txt and LICENSE-websdk.txt.
+The scripts are loaded locally, in the order websdk.client.ui.js then fingerprint.sdk.js.
