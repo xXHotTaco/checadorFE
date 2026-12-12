@@ -7,7 +7,7 @@ export function useFingerprintReader() {
   return {
     ...snapshot,
     canStart: fingerprintReader.canStart,
-    enumerate: () => fingerprintReader.enumerateDevices(),
+    enumerate: (options) => fingerprintReader.enumerateDevices(options),
     select: (uid) => fingerprintReader.select(uid),
     start: (uid, onCapture) => fingerprintReader.startAcquisition(uid, onCapture),
     stop: (reason) => fingerprintReader.stopAcquisition(reason),
