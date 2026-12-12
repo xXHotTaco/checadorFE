@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState } from "react";
+﻿import { useEffect, useState } from "react";
 import { useFingerprintReader } from "./hooks/useFingerprintReader.js";
 import { bytesToBase64 } from "./services/png.js";
 import { apiHealth, employeeApi } from "./services/api.js";
@@ -29,22 +29,12 @@ function App() {
   const [selectedEmployeeId, setSelectedEmployeeId] = useState("");
   const [apiState, setApiState] = useState({ api: "checking", database: "checking", matcher: "checking" });
   const [notice, setNotice] = useState(null);
-  const [identified, setIdentified] = useState(null);
-  const [checkInTime, setCheckInTime] = useState(null);
-  const [attendanceAction, setAttendanceAction] = useState(null);
   const [busy, setBusy] = useState(false);
   const [enrolling, setEnrolling] = useState(false);
-  const [identifying, setIdentifying] = useState(false);
-  const employeesRef = useRef([]);
-  const autoIdentifyRef = useRef(false);
-  const enrollmentRef = useRef(false);
-  const captureStartingRef = useRef(false);
-  const identifyTimerRef = useRef(null);
 
   async function refreshEmployees() {
     const result = await employeeApi.list();
     const currentEmployees = result.employees || [];
-    employeesRef.current = currentEmployees;
     setEmployees(currentEmployees);
     setSelectedEmployeeId((current) => current || (result.employees?.[0] ? String(result.employees[0].id) : ""));
   }
@@ -69,94 +59,13 @@ function App() {
     });
     void refreshAttendance().catch(() => setAttendance([]));
     void refreshHealth();
-    void reader.enumerate().then((devices) => {
-      if (devices.length && reader.reader.getSnapshot().selectedUid) {
-        autoIdentifyRef.current = true;
-        scheduleAutomaticIdentification(300);
-      }
-    });
+    void reader.enumerate();
     const interval = window.setInterval(() => void refreshHealth(), 10000);
     return () => {
       window.clearInterval(interval);
-      window.clearTimeout(identifyTimerRef.current);
-      autoIdentifyRef.current = false;
       void reader.stop("demo-unmount");
     };
   }, []);
-
-  function scheduleAutomaticIdentification(delay = 900) {
-    window.clearTimeout(identifyTimerRef.current);
-    identifyTimerRef.current = window.setTimeout(() => {
-      void startAutomaticIdentification();
-    }, delay);
-  }
-
-  async function startAutomaticIdentification() {
-    const current = reader.reader.getSnapshot();
-    if (!autoIdentifyRef.current || enrollmentRef.current || captureStartingRef.current ||
-        !current.selectedUid || !reader.reader.canStart) return;
-
-    captureStartingRef.current = true;
-    const uid = current.selectedUid;
-    const started = await reader.start(uid, async (capture) => {
-      setBusy(true);
-      setIdentifying(true);
-      setNotice({ tone: "info", text: "Huella detectada. Verificando identidad…" });
-      try {
-        if (capture.error || !capture.bytes) {
-          setNotice({ tone: "error", text: capture.error || "El lector no entregó una captura válida." });
-          return;
-        }
-        const result = await employeeApi.identifyAndPunch({ sampleFormat: "PNG", sample: bytesToBase64(capture.bytes) });
-        if (result.status === "IDENTIFIED") {
-          if (result.punch?.status === "DUPLICATE_SCAN") {
-            setNotice({ tone: "info", text: "Checada ya registrada. Retira el dedo para evitar repetirla." });
-          } else {
-            const actionTime = result.punch.action === "SALIDA"
-              ? result.punch.attendance.salidaEn
-              : result.punch.attendance.entradaEn;
-            setIdentified(result.employee);
-            setCheckInTime(new Date(actionTime));
-            setAttendanceAction(result.punch.action);
-            setNotice({
-              tone: "success",
-              text: (result.punch.action === "ENTRADA" ? "Entrada" : "Salida") + " registrada: " + result.employee.nombre + ".",
-            });
-            await refreshAttendance().catch(() => {});
-          }
-        } else if (result.status === "AMBIGUOUS_MATCH") {
-          setNotice({ tone: "error", text: "La captura no identifica a una sola persona." });
-        } else {
-          const hasRegisteredFingerprints = employeesRef.current.some((employee) => employee.huellaId);
-          setNotice({
-            tone: "error",
-            text: hasRegisteredFingerprints
-              ? "Huella no reconocida. No se registró la entrada."
-              : "Todavía no hay huellas registradas. Selecciona al empleado y pulsa Registrar huella primero.",
-          });
-        }
-      } catch (error) {
-        setNotice({ tone: "error", text: error.message || "No se pudo procesar la huella." });
-      } finally {
-        setBusy(false);
-        setIdentifying(false);
-        if (autoIdentifyRef.current && !enrollmentRef.current) scheduleAutomaticIdentification();
-      }
-    });
-    captureStartingRef.current = false;
-
-    if (!started && autoIdentifyRef.current && !enrollmentRef.current) {
-      setNotice({ tone: "error", text: reader.reader.getSnapshot().message || "No se pudo iniciar la identificación." });
-      scheduleAutomaticIdentification(1500);
-    }
-  }
-  function finishEnrollment() {
-    enrollmentRef.current = false;
-    setEnrolling(false);
-    setBusy(false);
-    autoIdentifyRef.current = true;
-    scheduleAutomaticIdentification(900);
-  }
 
   async function registerFingerprint() {
     if (!selectedEmployeeId) {
@@ -164,17 +73,11 @@ function App() {
       return;
     }
 
-    autoIdentifyRef.current = false;
-    window.clearTimeout(identifyTimerRef.current);
-    enrollmentRef.current = true;
     setEnrolling(true);
     setBusy(true);
     setNotice({ tone: "info", text: "Coloca el dedo para registrar la huella." });
-    setIdentified(null);
 
     try {
-      const stopped = await reader.stop("switch-to-registration");
-      if (!stopped) throw new Error("El lector no confirmÃ³ la detenciÃ³n. Intenta detectar el lector de nuevo.");
       const uid = reader.reader.getSnapshot().selectedUid;
       const started = await reader.start(uid, async (capture) => {
         try {
@@ -191,13 +94,15 @@ function App() {
         } catch (error) {
           setNotice({ tone: "error", text: error.message || "No se pudo registrar la huella." });
         } finally {
-          finishEnrollment();
+          setEnrolling(false);
+          setBusy(false);
         }
       });
       if (!started) throw new Error(reader.reader.getSnapshot().message || "No se pudo iniciar el registro.");
     } catch (error) {
       setNotice({ tone: "error", text: error.message || "No se pudo iniciar el registro de la huella." });
-      finishEnrollment();
+      setEnrolling(false);
+      setBusy(false);
     }
   }
 
@@ -227,9 +132,6 @@ function App() {
       await refreshEmployees();
       await refreshAttendance().catch(() => setAttendance([]));
       if (String(employee.id) === selectedEmployeeId) setSelectedEmployeeId("");
-      setIdentified(null);
-      setCheckInTime(null);
-      setAttendanceAction(null);
       setNotice({ tone: "success", text: "Empleado eliminado." });
     } catch (error) {
       setNotice({ tone: "error", text: error.message || "No se pudo eliminar el empleado." });
@@ -239,20 +141,10 @@ function App() {
   }
 
   async function detectReaders() {
-    setNotice(null);
     const devices = await reader.enumerate();
-    if (devices.length && reader.reader.getSnapshot().selectedUid) {
-      autoIdentifyRef.current = true;
-      scheduleAutomaticIdentification(300);
-    }
+    if (devices.length && reader.reader.getSnapshot().stopPending) await reader.retryStop();
   }
 
-  function selectReader(uid) {
-    if (reader.select(uid)) {
-      autoIdentifyRef.current = true;
-      scheduleAutomaticIdentification(300);
-    }
-  }
   const selectedEmployee = employees.find((employee) => String(employee.id) === selectedEmployeeId);
   const apiOnline = apiState.api === "ok";
   const dbOnline = apiState.database === "ok";
@@ -268,7 +160,10 @@ function App() {
             <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">IdentificaciÃ³n por huella</h1>
             <p className="mt-2 max-w-2xl text-slate-600">Registra empleados, asocia una huella y comprueba si el lector reconoce una captura.</p>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <a href="/checar" className="rounded-xl bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800">
+              Abrir checador
+            </a>
             <Status online={apiOnline}>API {apiOnline ? "conectada" : "sin conexiÃ³n"}</Status>
             <Status online={dbOnline}>MySQL {dbOnline ? "conectado" : "sin conexiÃ³n"}</Status>
             <Status online={matcherOnline}>SourceAFIS {matcherOnline ? "activo" : "inactivo"}</Status>
@@ -337,12 +232,12 @@ function App() {
             <div className="mb-5">
               <p className="text-sm font-bold text-blue-700">02 Â· Lector</p>
               <h2 className="mt-1 text-xl font-bold">Captura biomÃ©trica</h2>
-              <p className="mt-1 text-sm text-slate-600">Al detectar el lector, la identificación queda lista automáticamente. El registro de huella se inicia manualmente.</p>
+              <p className="mt-1 text-sm text-slate-600">Selecciona un empleado para registrar su huella. Usa el checador para marcar asistencia.</p>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              <Status online={readerOnline}>{readerOnline ? (enrolling ? "Registrando huella" : identifying ? "Procesando checada" : reader.capturing ? "Esperando huella" : "Identificación automática") : "Lector no disponible"}</Status>
-              <button onClick={() => void detectReaders()} disabled={!reader.available || reader.capturing || reader.status === "enumerating"}
+              <Status online={readerOnline}>{readerOnline && !reader.stopPending ? (enrolling ? "Registrando huella" : "Lector listo") : "Lector no disponible"}</Status>
+              <button onClick={() => void detectReaders()} disabled={busy || !reader.available || reader.status === "enumerating"}
                 className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
                 Detectar lectores
               </button>
@@ -350,7 +245,7 @@ function App() {
 
             {reader.devices.length > 0 && <label className="mt-4 grid gap-1.5 text-sm font-medium text-slate-700">
               Lector seleccionado
-              <select value={reader.selectedUid || ""} onChange={(event) => selectReader(event.target.value)}
+              <select value={reader.selectedUid || ""} onChange={(event) => reader.select(event.target.value)}
                 disabled={reader.capturing || reader.stopPending}
                 className="rounded-xl border border-slate-300 bg-white px-3 py-2.5">
                 <option value="" disabled>Selecciona un lector</option>
@@ -358,7 +253,7 @@ function App() {
               </select>
             </label>}
 
-            <p className="mt-3 min-h-10 text-sm text-slate-500">{identifying ? "Huella detectada. Verificando identidad…" : reader.capturing && !enrolling ? "Lector listo. Coloca un dedo para checar entrada." : reader.message}</p>
+            <p className="mt-3 min-h-10 text-sm text-slate-500">{reader.message}</p>
             {reader.quality?.label && <p className="text-xs text-slate-500">Calidad: {reader.quality.label}</p>}
 
             <div className="mt-5 border-t border-slate-100 pt-5">
@@ -373,18 +268,12 @@ function App() {
 
               <div className="mt-4 grid gap-3">
                 <button onClick={() => void registerFingerprint()}
-                  disabled={busy || !reader.selectedUid || !selectedEmployeeId || !apiOnline || !matcherOnline}
+                  disabled={busy || !reader.canStart || !selectedEmployeeId || !apiOnline || !matcherOnline}
                   className="rounded-xl bg-blue-700 px-4 py-3 text-sm font-semibold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300">
                   {enrolling ? "Coloca el dedo para registrar…" : "Registrar huella"}
                 </button>
               </div>
             </div>
-            {identified && <div className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50 p-4">
-              <p className="text-xs font-bold uppercase tracking-wide text-emerald-700">{attendanceAction === "SALIDA" ? "Salida registrada" : "Entrada registrada"}</p>
-              <p className="mt-1 text-lg font-bold text-emerald-950">{identified.nombre}</p>
-              <p className="text-sm text-emerald-800">NÃºmero {identified.numero} Â· ID {identified.id}</p>
-              {checkInTime && <p className="mt-2 text-sm font-semibold text-emerald-800">Hora: {formatPunchTime(checkInTime)}</p>}
-            </div>}
           </section>
 
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6 lg:col-span-2">
