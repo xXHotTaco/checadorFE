@@ -5,53 +5,10 @@ const EVENT_NAMES = [
   "AcquisitionStarted", "AcquisitionStopped", "ErrorOccurred", "CommunicationFailed",
 ];
 const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-function withTimeout(promise, milliseconds) {
-  let timer;
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("TIMEOUT")), milliseconds); }),
-  ]).finally(() => clearTimeout(timer));
-}
-const HID_CONFIG_KEY = "websdk";
-const HID_SESSION_ID_KEY = "websdk.sessionId";
-const HID_REFRESHED_PORT_KEY = "checador.hid.refreshedPort";
-const HID_CAPTURE_LOCK = "checador.hid.capture";
-
-async function reloadForStaleHidEndpoint() {
-  if (typeof window === "undefined") return false;
-
-  let cached;
-  try { cached = JSON.parse(window.sessionStorage.getItem(HID_CONFIG_KEY) || "null"); } catch { return false; }
-  const cachedPort = Number(cached?.port);
-  if (!Number.isInteger(cachedPort) || cachedPort <= 0) return false;
-
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 2500);
-  try {
-    const response = await window.fetch("https://127.0.0.1:52181/get_connection", {
-      cache: "no-store",
-      signal: controller.signal,
-    });
-    if (!response.ok) return false;
-
-    const configuration = await response.json();
-    const endpoint = new URL(configuration.endpoint);
-    const currentPort = Number(endpoint.searchParams.get("web_sdk_port"));
-    if (!Number.isInteger(currentPort) || currentPort <= 0 || currentPort === cachedPort) return false;
-
-    const portKey = String(currentPort);
-    if (window.sessionStorage.getItem(HID_REFRESHED_PORT_KEY) === portKey) return false;
-    window.sessionStorage.setItem(HID_REFRESHED_PORT_KEY, portKey);
-    window.sessionStorage.removeItem(HID_CONFIG_KEY);
-    window.sessionStorage.removeItem(HID_SESSION_ID_KEY);
-    window.location.reload();
-    return true;
-  } catch {
-    return false;
-  } finally {
-    window.clearTimeout(timer);
-  }
-}
+const withTimeout = (promise, milliseconds) => Promise.race([
+  promise,
+  new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT")), milliseconds)),
+]);
 
 class HidFingerprintReader {
   constructor() {
@@ -60,13 +17,8 @@ class HidFingerprintReader {
     this.devices = [];
     this.active = null;
     this.lastUid = null;
-    this.lastCaptureUid = null;
-    this.releaseCaptureLock = null;
     this.generation = 0;
     this.recoveryAttempts = 0;
-    this.enumeration = null;
-    this.recoveryTimer = null;
-    this.restartingQueue = false;
     this.snapshot = {
       available: false, serviceState: "unknown", status: "idle",
       message: "Inicializando el lector.", devices: [], selectedUid: null,
@@ -103,41 +55,12 @@ class HidFingerprintReader {
   }
 
   resetApi() {
-    this.disconnectApi();
-    this.api = this.createApi();
-  }
-
-  disconnectApi() {
     if (this.api) {
       for (const [name, handler] of this.handlers) this.api.off(name, handler);
       try { this.api.webChannel?.disconnect(); } catch { /* The SDK may still be connecting. */ }
     }
     this.handlers.clear();
-    this.api = null;
-  }
-
-  async restartQueue() {
-    if (this.restartingQueue) return;
-    this.restartingQueue = true;
-    clearTimeout(this.recoveryTimer);
-    this.recoveryTimer = null;
-    try {
-      await this.stopAcquisition("queue-reset");
-    } finally {
-      this.disconnectApi();
-      try {
-        window.sessionStorage.removeItem(HID_CONFIG_KEY);
-        window.sessionStorage.removeItem(HID_SESSION_ID_KEY);
-        window.sessionStorage.removeItem(HID_REFRESHED_PORT_KEY);
-      } catch { /* Reload still discards the SDK instance if storage is unavailable. */ }
-      try {
-        // Reload to discard the SDK's in-memory request queue and configuration.
-        window.location.reload();
-      } catch (error) {
-        this.restartingQueue = false;
-        throw error;
-      }
-    }
+    this.api = this.createApi();
   }
 
   subscribe(listener) {
@@ -152,33 +75,16 @@ class HidFingerprintReader {
 
   publish(update = {}) {
     this.snapshot = { ...this.snapshot, ...update };
-    this.releaseCaptureLockIfIdle();
     const value = this.getSnapshot();
     for (const listener of this.listeners) listener(value);
   }
 
   get canStart() {
     return Boolean(this.api && this.snapshot.selectedUid && !this.active &&
-      !this.enumeration && this.snapshot.serviceState === "accessible" &&
       !this.snapshot.capturing && !this.snapshot.stopPending);
   }
 
-  enumerateDevices({ reconnect = false } = {}) {
-    if (this.enumeration) return this.enumeration;
-    clearTimeout(this.recoveryTimer);
-    this.recoveryTimer = null;
-    this.enumeration = Promise.resolve().then(() => {
-      if (reconnect && !this.active) this.resetApi();
-      return this.readDevices();
-    }).finally(() => {
-      this.enumeration = null;
-      this.publish();
-      if (this.snapshot.serviceState === "error") this.scheduleRecovery();
-    });
-    return this.enumeration;
-  }
-
-  async readDevices() {
+  async enumerateDevices() {
     if (!this.api) {
       this.publish({ status: "error", serviceState: "unavailable", message: "SDK HID no disponible." });
       return [];
@@ -188,14 +94,15 @@ class HidFingerprintReader {
       const ids = await withTimeout(this.api.enumerateDevices(), 8000);
       const list = Array.isArray(ids) ? ids.filter((value) => typeof value === "string" && value.length < 256) : [];
       const oldUid = this.snapshot.selectedUid;
-      const devices = list.map((uid, index) => ({
-        uid, label: "Lector USB " + (index + 1), connected: true,
+      const devices = await Promise.all(list.map(async (uid, index) => {
+        let description = null;
+        try { description = await withTimeout(this.api.getDeviceInfo(uid), 5000); } catch { /* Info is optional. */ }
+        return { uid, label: "Lector USB " + (index + 1), connected: true, description };
       }));
       const selectedUid = devices.some((device) => device.uid === oldUid) ? oldUid :
         (devices.length === 1 ? devices[0].uid : null);
       this.devices = devices;
       this.recoveryAttempts = 0;
-      try { window.sessionStorage.removeItem(HID_REFRESHED_PORT_KEY); } catch { /* Storage may be unavailable. */ }
       this.publish({
         devices, selectedUid, serviceState: "accessible", status: devices.length ? "ready" : "no-reader",
         message: devices.length
@@ -206,11 +113,9 @@ class HidFingerprintReader {
     } catch (error) {
       const reason = safeHidError(error);
       this.resetApi();
-      if (await reloadForStaleHidEndpoint()) return [];
-      this.devices = [];
       this.publish({
         devices: [], selectedUid: null, serviceState: "error", status: "error",
-        message: reason + ". Pulsa Detectar lector para volver a intentar la conexión.",
+        message: reason + ". Reinicié el cliente HID; pulsa Detectar lectores para reintentar.",
       });
       return [];
     }
@@ -222,43 +127,8 @@ class HidFingerprintReader {
     return true;
   }
 
-  releaseCaptureLockIfIdle() {
-    if (this.active || this.snapshot.stopPending || !this.releaseCaptureLock) return;
-    this.releaseCaptureLock();
-    this.releaseCaptureLock = null;
-  }
-
-  startAcquisition(uid, onCapture) {
-    const locks = globalThis.navigator?.locks;
-    if (!locks) return this.startWithReader(uid, onCapture);
-    if (!this.canStart) return Promise.resolve(false);
-
-    return new Promise((resolve) => {
-      void locks.request(HID_CAPTURE_LOCK, { ifAvailable: true }, async (lock) => {
-        if (!lock) {
-          if (this.canStart) {
-            this.publish({ status: "error", message: "Otra pestaña del checador está usando el lector." });
-          }
-          resolve(false);
-          return;
-        }
-
-        const untilIdle = new Promise((release) => { this.releaseCaptureLock = release; });
-        try {
-          resolve(await this.startWithReader(uid, onCapture));
-        } finally {
-          this.releaseCaptureLockIfIdle();
-          await untilIdle;
-        }
-      }).catch(() => {
-        this.publish({ status: "error", message: "No se pudo reservar el lector para esta pestaña." });
-        resolve(false);
-      });
-    });
-  }
-
-  async startWithReader(uid, onCapture) {
-    if (!this.canStart || !uid ||
+  async startAcquisition(uid, onCapture) {
+    if (!this.api || this.active || this.snapshot.stopPending || !uid ||
         !this.devices.some((device) => device.uid === uid)) return false;
     const format = window.Fingerprint?.SampleFormat?.PngImage;
     if (typeof format !== "number") {
@@ -267,48 +137,33 @@ class HidFingerprintReader {
     }
     const active = {
       uid,
-      captureUid: uid,
       generation: ++this.generation,
       accepted: false,
       onCapture: typeof onCapture === "function" ? onCapture : () => {},
       startedAt: performance.now(),
     };
     this.lastUid = uid;
-    this.lastCaptureUid = uid;
     this.active = active;
     this.publish({
       status: "starting", capturing: false, captureStartedAt: new Date().toISOString(),
       captureLatencyMs: null, message: "Iniciando la lectura biométrica.",
     });
     try {
-      try {
-        await withTimeout(this.api.startAcquisition(format, active.captureUid), 10000);
-      } catch (error) {
-        const canUseDefaultReader = this.active === active && !this.snapshot.capturing &&
-          this.devices.length === 1 && /^StartAcquisition: 80070057$/i.test(error?.message);
-        if (!canUseDefaultReader) throw error;
-        // HID accepts an omitted device ID. Only use it when there is one reader.
-        active.captureUid = undefined;
-        this.lastCaptureUid = undefined;
-        await withTimeout(this.api.startAcquisition(format), 10000);
-      }
+      await withTimeout(this.api.startAcquisition(format, uid), 10000);
       if (this.active === active && active.generation === this.generation) {
         this.publish({ status: "capturing", capturing: true, serviceState: "accessible", message: "Coloca un dedo en el lector." });
       }
       return true;
-    } catch (error) {
-      if (this.active !== active) return false;
-      this.active = null;
-      const reason = safeHidError(error);
+    } catch {
+      if (this.active === active) this.active = null;
       this.publish({
-        status: "stopping", capturing: false, stopPending: true,
-        message: "No se confirmó el inicio. Deteniendo la captura.",
+        status: "error", capturing: false, stopPending: true,
+        message: "No se confirmó el inicio de la captura. Espera a que el lector responda antes de reintentar.",
       });
       try {
-        await withTimeout(this.api.stopAcquisition(active.captureUid), 8000);
+        await withTimeout(this.api.stopAcquisition(uid), 8000);
         this.publish({ stopPending: false });
       } catch { /* The kiosk remains blocked until reconnect and retry. */ }
-      this.publish({ status: "error", message: reason + ". Pulsa Detectar lector para reconectar." });
       return false;
     }
   }
@@ -321,7 +176,7 @@ class HidFingerprintReader {
     this.generation += 1;
     this.publish({ capturing: false, stopPending: true, status: "stopping", message: "Deteniendo el lector." });
     try {
-      await withTimeout(this.api.stopAcquisition(active.captureUid), 8000);
+      await withTimeout(this.api.stopAcquisition(active.uid), 8000);
       this.publish({ stopPending: false, status: "ready", message: "Lectura detenida. Espera antes de volver a escanear." });
       return true;
     } catch {
@@ -331,10 +186,11 @@ class HidFingerprintReader {
   }
 
   async retryStop() {
-    if (!this.api || !this.lastUid) return false;
+    const uid = this.snapshot.selectedUid || this.lastUid;
+    if (!this.api || !uid) return false;
     this.publish({ stopPending: true, status: "stopping", message: "Reintentando detener el lector." });
     try {
-      await withTimeout(this.api.stopAcquisition(this.lastCaptureUid), 8000);
+      await withTimeout(this.api.stopAcquisition(uid), 8000);
       this.publish({ stopPending: false, status: "ready", serviceState: "accessible", message: "La adquisición está detenida." });
       return true;
     } catch {
@@ -385,17 +241,7 @@ class HidFingerprintReader {
       return;
     }
     if (name === "AcquisitionStopped") {
-      active.accepted = true;
-      this.active = null;
-      this.generation += 1;
-      const message = "HID detuvo la captura antes de recibir una huella.";
-      this.publish({
-        capturing: false, stopPending: false, status: "error", message,
-        lastEvent: { name, time: new Date().toISOString() },
-      });
-      try {
-        active.onCapture({ error: message, readerStopped: true, generation: active.generation });
-      } catch { /* Keep callback errors out of the SDK event dispatcher. */ }
+      this.publish({ capturing: false, lastEvent: { name, time: new Date().toISOString() } });
       return;
     }
     if (name === "SamplesAcquired") this.acceptSampleEvent(active, event);
@@ -438,7 +284,7 @@ class HidFingerprintReader {
     });
     let stopped = false;
     try {
-      await withTimeout(this.api.stopAcquisition(active.captureUid), 8000);
+      await withTimeout(this.api.stopAcquisition(active.uid), 8000);
       stopped = true;
     } catch { /* Preserve the accepted event but prevent a second acquisition. */ }
     this.publish({
@@ -457,7 +303,7 @@ class HidFingerprintReader {
     this.active = null;
     this.generation += 1;
     this.publish({ capturing: false, stopPending: true, status: "error", message });
-    void withTimeout(this.api.stopAcquisition(active.captureUid), 8000)
+    void withTimeout(this.api.stopAcquisition(active.uid), 8000)
       .then(() => this.publish({ stopPending: false }))
       .catch(() => {});
     try { active.onCapture({ error: message, generation: active.generation }); } catch { /* Ignore UI callback errors. */ }
@@ -473,13 +319,10 @@ class HidFingerprintReader {
   }
 
   scheduleRecovery() {
-    if (this.restartingQueue || this.enumeration || this.recoveryTimer !== null || this.recoveryAttempts >= 3) return;
+    if (this.recoveryAttempts >= 3) return;
     const attempt = this.recoveryAttempts++;
     const delay = [400, 1000, 2000][attempt];
-    this.recoveryTimer = setTimeout(() => {
-      this.recoveryTimer = null;
-      void this.enumerateDevices();
-    }, delay);
+    setTimeout(() => { void this.enumerateDevices(); }, delay);
   }
 
   cleanup() {
@@ -499,16 +342,8 @@ function safeHidError(error) {
   const message = typeof error?.message === "string" ? error.message : "";
   if (message === "TIMEOUT") return "La solicitud al lector agotó el tiempo de espera";
   if (message === "Communication failure.") return "Falló la comunicación con el cliente HID";
-  const sdkError = /^(EnumerateDevices|GetDeviceInfo|StartAcquisition|StopAcquisition): ([0-9a-f]{8})$/i.exec(message);
-  if (sdkError) {
-    const operation = {
-      enumeratedevices: "detectar el lector",
-      getdeviceinfo: "consultar el lector",
-      startacquisition: "iniciar la captura",
-      stopacquisition: "detener la captura",
-    }[sdkError[1].toLowerCase()];
-    return "HID devolvió " + sdkError[2].toUpperCase() + " al " + operation;
-  }
+  const sdkError = /^(EnumerateDevices|GetDeviceInfo): ([0-9a-f]{8})$/i.exec(message);
+  if (sdkError) return "El SDK HID respondió con el código " + sdkError[2].toUpperCase();
   return "No se pudo comunicar con HID. Revisa DpHost y el cliente HID Authentication Device Client";
 }
 
